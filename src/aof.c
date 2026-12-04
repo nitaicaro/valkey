@@ -3312,7 +3312,7 @@ int rewriteAppendOnlyFileRio(rio *aof) {
         sdsfree(ts);
     }
 
-    if (rewriteFunctions(aof) == C_ERR) goto werr;
+    if (rewriteFunctions(aof) == 0) goto werr;
 
     serverDb *db;
     forEachCreatedDb(db) {
