@@ -3717,6 +3717,7 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
     }
 
     test "Slot migration target disconnect during snapshot does not busy-spin event loop" {
+        test_config_set {R 1} forkless-policy require-fork
         # Pick a slot owned by node 1 (no replica) and populate keys so the
         # snapshot child stays alive long enough to disconnect the target.
         set tag ""
@@ -3767,6 +3768,22 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         if {$delta >= 10000} {
             fail "Event loop busy-spun after slot migration target disconnect ($delta cycles)"
         }
+    }
+
+    test "Slot migration snapshot is forkless with prefer-forkless" {
+        ensure_slot_on_node 1 16383
+        # Keys with the {6ZJ} hash tag are in slot 16383.
+        R 1 debug populate 100 "{6ZJ}" 10
+        set value [R 1 GET "{6ZJ}:0"]
+        set forks_before [getInfoProperty [R 1 info stats] total_forks]
+
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        wait_for_migration 0 16383
+
+        assert_equal 100 [R 0 CLUSTER COUNTKEYSINSLOT 16383]
+        assert_equal 0 [R 1 CLUSTER COUNTKEYSINSLOT 16383]
+        assert_equal $value [R 0 GET "{6ZJ}:0"]
+        assert_equal $forks_before [getInfoProperty [R 1 info stats] total_forks]
     }
 }
 

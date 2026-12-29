@@ -1823,7 +1823,7 @@ void syncCommand(client *c) {
         } else {
             /* We don't have a BGSAVE in progress, let's start one. Diskless
              * or disk-based mode is determined by replica's capacity. */
-            if (!hasActiveChildProcess() && !replicationWaitsForAofRewrite()) {
+            if (!hasActiveSaveOrChild() && !replicationWaitsForAofRewrite()) {
                 replCohortKey cohort_key = replicaCohortKey(c);
                 startBgsaveForReplication(c->repl_data->replica_capa, &cohort_key);
             } else {
@@ -2547,6 +2547,10 @@ void slotMigrationPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *c
         if (server.slot_migration_pipe_bufflen == 0) {
             /* EOF - write end was closed. */
             aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
+            if (!isForkSlotSnapshotInProgress()) {
+                slotMigrationForklessSnapshotDone();
+                return;
+            }
             /* Now that the target have finished reading, notify the child that it's safe to exit.
              * When the server detects the child has exited, it can mark the target as online, and
              * start streaming the slot replication buffers. */

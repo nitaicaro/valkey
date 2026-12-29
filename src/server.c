@@ -930,10 +930,10 @@ int hasActiveChildProcess(void) {
     return server.child_pid != -1;
 }
 
-/* Returns true if a background save (fork or forkless) or child process is
- * active. */
+/* Returns true if a background save or slot migration snapshot (fork or
+ * forkless) or child process is active. */
 int hasActiveSaveOrChild(void) {
-    return hasActiveChildProcess() || isSaveInProgress();
+    return hasActiveChildProcess() || isSaveInProgress() || isSlotMigrationSnapshotInProgress();
 }
 
 void resetChildState(void) {
@@ -5428,8 +5428,8 @@ int finishShutdown(void) {
         }
     }
 
-    if (server.child_type == CHILD_TYPE_SLOT_MIGRATION) {
-        serverLog(LL_WARNING, "There is a slot migration child. Killing it!");
+    if (isSlotMigrationSnapshotInProgress()) {
+        serverLog(LL_WARNING, "There is a slot migration snapshot in progress. Stopping it!");
         killSlotMigrationChild();
     }
 

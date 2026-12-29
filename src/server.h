@@ -3670,6 +3670,7 @@ void aofSyncNextFlush(void);
 void aofOffloadFlushCheckStuck(void);
 void aofPipeReadable(aeEventLoop *el, int fd, void *privdata, int mask);
 int rewriteSelectDbRio(rio *aof, int db_num);
+int rewriteObjectRio(rio *aof, robj *o, int db_num);
 
 /* Child info */
 void openChildInfoPipe(void);

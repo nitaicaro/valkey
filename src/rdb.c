@@ -4733,7 +4733,7 @@ void bgsaveCommand(client *c) {
 
     if (isSaveInProgress()) {
         addReplyError(c, "Background save already in progress");
-    } else if (hasActiveChildProcess() || server.in_exec) {
+    } else if (hasActiveSaveOrChild() || server.in_exec) {
         if (schedule || server.in_exec) {
             /* The save method is chosen when the scheduled save starts. */
             server.rdb_bgsave_scheduled = 1;
@@ -4743,6 +4743,10 @@ void bgsaveCommand(client *c) {
                 serverLog(LL_NOTICE, "Background saving scheduled to run after transaction execution");
             }
             addReplyStatus(c, "Background saving scheduled");
+        } else if (isForklessSlotSnapshotInProgress()) {
+            addReplyError(c, "A slot migration snapshot is in progress: can't BGSAVE right now. "
+                             "Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever "
+                             "possible.");
         } else {
             addReplyError(c, "Another child process is active (AOF?): can't BGSAVE right now. "
                              "Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever "
