@@ -41,8 +41,18 @@ typedef struct {
     } u;
 } forklessSaveInfo;
 
+typedef struct {
+    bgIterator *iter;
+    int pipe_write;
+    forklessSlotSnapshotTailFunc write_tail;
+    int tail_dbid;
+} forklessSlotSnapshotInfo;
+
 /* Keep a global indicator of the current iterator (for cancellation purposes). */
 static forklessSaveInfo *currentForklessSave = NULL;
+static forklessSlotSnapshotInfo *currentForklessSlotSnapshot = NULL;
+
+static _Atomic bool slotSnapshotFailed = false; /* Set by the thread before it closes the pipe. */
 
 /* True while a socket forkless save's iterator is scanning the keyspace. During
  * that time the syncing replicas are not fed from the shared replication backlog
@@ -750,7 +760,7 @@ static int forklessSaveCommonStart(forklessSaveInfo *saveInfo, int req, int rdbv
     return C_OK;
 }
 
-static void startBackgroundThread(forklessSaveInfo *saveInfo) {
+static void startBackgroundThread(void *(*processor)(void *), void *arg) {
     serverAssert(onServerMainThread());
 
     pthread_t thread_id;
@@ -759,7 +769,7 @@ static void startBackgroundThread(forklessSaveInfo *saveInfo) {
     serverInitThreadAttribute(&attr);
     pthread_rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     serverAssert(pthread_rc == 0);
-    pthread_rc = pthread_create(&thread_id, &attr, &forklessSaveProcessor, saveInfo);
+    pthread_rc = pthread_create(&thread_id, &attr, processor, arg);
     serverAssert(pthread_rc == 0);
     pthread_rc = pthread_attr_destroy(&attr);
     serverAssert(pthread_rc == 0);
@@ -837,7 +847,7 @@ int forklessSaveToDisk(const char *filename) {
     atomic_store_explicit(&server.stat_current_save_keys_total, dbTotalServerKeyCount(), memory_order_relaxed);
     atomic_store_explicit(&server.stat_current_save_keys_processed, 0, memory_order_relaxed);
 
-    startBackgroundThread(saveInfo);
+    startBackgroundThread(forklessSaveProcessor, saveInfo);
 
     /* at this point, background iteration has started (saveInfo will be freed later) */
     return C_OK;
@@ -888,6 +898,13 @@ forklessFallbackReason forklessSaveFallbackReason(void) {
     if (!moduleAllModulesHandleForkless()) return FORKLESS_FALLBACK_MODULE;
     /* A forkless save currently doesn't include slot import state or importing keys. */
     if (clusterIsAnySlotImporting()) return FORKLESS_FALLBACK_SLOT_IMPORT;
+    return FORKLESS_FALLBACK_NONE;
+}
+
+/* Why a forkless slot migration snapshot can't be used right now. It only walks
+ * the slots being exported, so unlike a save it doesn't care about slot imports. */
+forklessFallbackReason forklessSlotSnapshotFallbackReason(void) {
+    if (!moduleAllModulesHandleForkless()) return FORKLESS_FALLBACK_MODULE;
     return FORKLESS_FALLBACK_NONE;
 }
 
@@ -1132,7 +1149,7 @@ int forklessSaveToSockets(int req, int rdbver) {
     atomic_store_explicit(&server.stat_current_save_keys_total, dbTotalServerKeyCount(), memory_order_relaxed);
     atomic_store_explicit(&server.stat_current_save_keys_processed, 0, memory_order_relaxed);
 
-    startBackgroundThread(saveInfo);
+    startBackgroundThread(forklessSaveProcessor, saveInfo);
 
     return C_OK;
 
@@ -1203,4 +1220,89 @@ sds forkless_catDebugInfo(sds info) {
                         status.queue_length_target,
                         status.dbentries_queued,
                         status.dbentries_processed);
+}
+
+static void *forklessSlotSnapshotProcessor(void *arg) {
+    forklessSlotSnapshotInfo *info = arg;
+    serverSetCpuAffinity(server.bgsave_cpulist);
+
+    rio aof;
+    rioInitWithFd(&aof, info->pipe_write);
+    bool ok = true;
+    int dbid = -1;
+    bgIteratorItem *item;
+    while ((item = bgIteratorRead(info->iter))->type != BGITERATOR_ITEM_COMPLETE) {
+        if (item->type == BGITERATOR_ITEM_TERMINATED) {
+            ok = false;
+            break;
+        }
+        /* Writes made during the snapshot are not sent from here yet. They
+         * still reach the target through the output buffer, as with fork, but
+         * a write to a key that was not sent yet is then applied twice. */
+        if (item->type != BGITERATOR_ITEM_DBENTRY) continue;
+        if (item->dbid != dbid) {
+            dbid = item->dbid;
+            if (rewriteSelectDbRio(&aof, dbid) == C_ERR) {
+                ok = false;
+                break;
+            }
+        }
+        if (rewriteObjectRio(&aof, item->u.dbe.de, dbid) == C_ERR) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok && info->write_tail(&aof, info->tail_dbid) == C_ERR) ok = false;
+    if (ok && rioFlush(&aof) == 0) ok = false;
+    rioFreeFd(&aof);
+    slotSnapshotFailed = !ok;
+    close(info->pipe_write);
+    bgIteratorClose(info->iter);
+    return NULL;
+}
+
+static void forklessSlotSnapshotCleanup(bool terminated, void *privdata) {
+    UNUSED(terminated);
+    serverAssert(privdata == currentForklessSlotSnapshot);
+    currentForklessSlotSnapshot = NULL;
+    zfree(privdata);
+}
+
+/* Starts a thread that writes the keys of the given slots into pipe_write,
+ * followed by write_tail, then closes pipe_write. */
+void forklessSlotSnapshotStart(const char *name,
+                               const int *slots,
+                               int slots_count,
+                               int pipe_write,
+                               forklessSlotSnapshotTailFunc write_tail,
+                               int tail_dbid) {
+    serverAssert(onServerMainThread());
+    serverAssert(currentForklessSlotSnapshot == NULL);
+
+    forklessSlotSnapshotInfo *info = zmalloc(sizeof(*info));
+    info->iter = bgIteratorCreateSlotsIter(name, BGITERATOR_CONSISTENCY_EVENTUAL, slots, slots_count, NULL,
+                                           forklessSlotSnapshotCleanup, info);
+    info->pipe_write = pipe_write;
+    info->write_tail = write_tail;
+    info->tail_dbid = tail_dbid;
+    currentForklessSlotSnapshot = info;
+    slotSnapshotFailed = false;
+
+    startBackgroundThread(forklessSlotSnapshotProcessor, info);
+}
+
+void forklessSlotSnapshotCancel(void) {
+    serverAssert(onServerMainThread());
+    if (currentForklessSlotSnapshot && !bgIteratorIsTerminating(currentForklessSlotSnapshot->iter)) {
+        bgIteratorTerminate(currentForklessSlotSnapshot->iter);
+    }
+}
+
+int forklessSlotSnapshotFailed(void) {
+    return slotSnapshotFailed;
+}
+
+/* True until bgiteration releases the slot snapshot's iterator. */
+int isForklessSlotSnapshotInProgress(void) {
+    return currentForklessSlotSnapshot != NULL;
 }

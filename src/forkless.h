@@ -22,6 +22,7 @@ int forklessSaveToDisk(const char *filename);
 int forklessSaveToSockets(int req, int rdbver);
 forklessFallbackReason forklessSaveFallbackReason(void);
 forklessFallbackReason forklessSyncFallbackReason(int socket_target, int req, int mincapa, compressionAlgo compr);
+forklessFallbackReason forklessSlotSnapshotFallbackReason(void);
 void forklessSaveCancel(void);
 void forklessSaveCancelReplicaSync(void);
 int isForklessSaveInProgress(void);
@@ -29,5 +30,17 @@ sds forkless_catInfo(sds info);
 sds forkless_catDebugInfo(sds info);
 int forklessIteratorOwnsIncomingReplication(void);
 void retireForklessManagedReplica(client *c);
+
+/* Writes the end of a slot snapshot, after the last key. */
+typedef int (*forklessSlotSnapshotTailFunc)(rio *r, int dbid);
+void forklessSlotSnapshotStart(const char *name,
+                               const int *slots,
+                               int slots_count,
+                               int pipe_write,
+                               forklessSlotSnapshotTailFunc write_tail,
+                               int tail_dbid);
+void forklessSlotSnapshotCancel(void);
+int forklessSlotSnapshotFailed(void);
+int isForklessSlotSnapshotInProgress(void);
 
 #endif
