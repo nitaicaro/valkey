@@ -2335,12 +2335,8 @@ void unlinkClient(client *c) {
         /* Check if this is the slot migration client we are writing to in a
          * child process*/
         if (server.slot_migration_pipe_conn == c->conn) {
-            server.slot_migration_pipe_conn = NULL;
-            if (server.slot_migration_pipe_read != -1) {
-                aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
-            }
             serverLog(LL_NOTICE, "Slot migration target dropped, killing fork child.");
-            killSlotMigrationChild();
+            killSlotMigrationSnapshot();
         }
         /* Only use shutdown when the fork is active and we are the parent. */
         if (server.child_type && !c->flag.repl_rdb_channel) {

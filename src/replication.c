@@ -1823,7 +1823,7 @@ void syncCommand(client *c) {
         } else {
             /* We don't have a BGSAVE in progress, let's start one. Diskless
              * or disk-based mode is determined by replica's capacity. */
-            if (!hasActiveChildProcess() && !replicationWaitsForAofRewrite()) {
+            if (!hasActiveSaveOrChild() && !replicationWaitsForAofRewrite()) {
                 replCohortKey cohort_key = replicaCohortKey(c);
                 startBgsaveForReplication(c->repl_data->replica_capa, &cohort_key);
             } else {
@@ -2516,21 +2516,11 @@ void slotMigrationPipeWriteHandler(struct connection *conn) {
     }
 }
 
-/* Called in slot migration source, when there's data to read from the child's slot migration pipe. */
+/* Called in slot migration source, when there's data to read from the slot migration pipe. */
 void slotMigrationPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *clientData, int mask) {
     UNUSED(mask);
     UNUSED(clientData);
     UNUSED(eventLoop);
-    /* No work to do if our connection has been closed. Drop the read event
-     * because the pipe is level-triggered, and ensure the child is killed in
-     * case slot_migration_pipe_conn was cleared before unlinkClient() ran
-     * (e.g. if freeClient() went async in the error paths below). */
-    if (!server.slot_migration_pipe_conn) {
-        aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
-        killSlotMigrationChild();
-        return;
-    }
-
     if (!server.slot_migration_pipe_buff) server.slot_migration_pipe_buff = zmalloc(PROTO_IOBUF_LEN);
 
     while (1) {
@@ -2538,9 +2528,14 @@ void slotMigrationPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *c
         if (server.slot_migration_pipe_bufflen < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
             serverLog(LL_WARNING, "Slot migration, read error sending snapshot to target: %s", strerror(errno));
+            if (!server.slot_migration_pipe_conn) {
+                aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
+                return;
+            }
             client *target = connGetPrivateData(server.slot_migration_pipe_conn);
             freeClient(target); /* Free client will kill the slot migration child */
-            server.slot_migration_pipe_conn = NULL;
+            /* If freeClient() went async, unlinkClient() won't match it later. */
+            if (server.slot_migration_pipe_conn) killSlotMigrationSnapshot();
             return;
         }
 
@@ -2555,6 +2550,11 @@ void slotMigrationPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *c
             return;
         }
 
+        /* The snapshot was killed and detached from the target. Drop the bytes
+         * until EOF, so that the snapshot ends through the same EOF path as a
+         * successful one. */
+        if (!server.slot_migration_pipe_conn) continue;
+
         ssize_t nwritten;
         connection *conn = server.slot_migration_pipe_conn;
         client *target = connGetPrivateData(conn);
@@ -2563,7 +2563,8 @@ void slotMigrationPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *c
                 serverLog(LL_WARNING, "Slot migration transfer, write error sending DB to target: %s",
                           connGetLastError(conn));
                 freeClient(target); /* Free client will kill the slot migration child */
-                server.slot_migration_pipe_conn = NULL;
+                /* If freeClient() went async, unlinkClient() won't match it later. */
+                if (server.slot_migration_pipe_conn) killSlotMigrationSnapshot();
                 return;
             }
             /* An error and still in connected state, is equivalent to EAGAIN */

@@ -22,6 +22,7 @@ int forklessSaveToDisk(const char *filename);
 int forklessSaveToSockets(int req, int rdbver);
 forklessFallbackReason forklessSaveFallbackReason(void);
 forklessFallbackReason forklessSyncFallbackReason(int socket_target, int req, int mincapa, compressionAlgo compr);
+forklessFallbackReason forklessSlotSnapshotFallbackReason(void);
 void forklessSaveCancel(void);
 void forklessSaveCancelReplicaSync(void);
 int isForklessSaveInProgress(void);
@@ -29,5 +30,14 @@ sds forkless_catInfo(sds info);
 sds forkless_catDebugInfo(sds info);
 int forklessIteratorOwnsIncomingReplication(void);
 void retireForklessManagedReplica(client *c);
+
+void forklessSlotSnapshotStart(const char *name,
+                               const int *slots,
+                               int slots_count,
+                               int pipe_write,
+                               int safe_to_exit_pipe,
+                               int dbid);
+void forklessSlotSnapshotCancel(void);
+int isForklessSlotSnapshotInProgress(void);
 
 #endif

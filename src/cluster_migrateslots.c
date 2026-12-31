@@ -353,6 +353,30 @@ bool doSlotRangesOverlap(slotRange *range1, slotRange *range2) {
            range1->start_slot <= range2->end_slot;
 }
 
+/* Returns a new array with every slot in slot_ranges, and sets *count to its
+ * length. The caller frees it. */
+static int *getSlotsFromSlotRanges(list *slot_ranges, int *count) {
+    listIter li;
+    listNode *ln;
+    /* Count the slots, to allocate the array at its exact size. */
+    *count = 0;
+    listRewind(slot_ranges, &li);
+    while ((ln = listNext(&li))) {
+        slotRange *r = ln->value;
+        *count += r->end_slot - r->start_slot + 1;
+    }
+
+    /* Fill the array. */
+    int *slots = zmalloc(sizeof(int) * *count);
+    int i = 0;
+    listRewind(slot_ranges, &li);
+    while ((ln = listNext(&li))) {
+        slotRange *r = ln->value;
+        for (int slot = r->start_slot; slot <= r->end_slot; slot++) slots[i++] = slot;
+    }
+    return slots;
+}
+
 /* Return whether or not the two lists of slot ranges overlap or are
  * distinct. */
 bool doSlotRangeListsOverlap(list *ranges1, list *ranges2) {
@@ -1833,6 +1857,68 @@ bool shouldRewriteHashtableIndex(int didx, hashtable *ht, void *privdata) {
     return isSlotInSlotRanges(didx, (list *)privdata);
 }
 
+bool isForkSlotSnapshotInProgress(void) {
+    return server.child_type == CHILD_TYPE_SLOT_MIGRATION;
+}
+
+bool isSlotMigrationSnapshotInProgress(void) {
+    return isForkSlotSnapshotInProgress() || isForklessSlotSnapshotInProgress();
+}
+
+static void resetSlotMigrationPipe(void) {
+    if (server.slot_migration_child_exit_pipe != -1) close(server.slot_migration_child_exit_pipe);
+    if (server.slot_migration_pipe_read > 0) {
+        aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
+        close(server.slot_migration_pipe_read);
+    }
+    server.slot_migration_child_exit_pipe = -1;
+    server.slot_migration_pipe_read = -1;
+    server.slot_migration_pipe_conn = NULL;
+    zfree(server.slot_migration_pipe_buff);
+    server.slot_migration_pipe_buff = NULL;
+    server.slot_migration_pipe_bufflen = 0;
+}
+
+/* Create the pipes of a slot export snapshot, fork or forkless, and returns
+ * the ends used by the snapshot writer. */
+static int slotExportJobCreateSnapshotPipes(slotMigrationJob *job, int *pipe_write, int *safe_to_exit_pipe) {
+    int pipefds[2];
+    serverAssert(server.slot_migration_pipe_read == -1 && server.slot_migration_child_exit_pipe == -1);
+
+    /* Create a pipe that is used to transfer the slot data bytes to the main
+     * thread (the parent, for a fork snapshot). The writer can't write directly
+     * to the sockets, since in case of TLS we must let the main thread handle a
+     * continuous TLS state. */
+    if (anetPipe(pipefds, O_NONBLOCK, 0) == -1) return C_ERR;
+    server.slot_migration_pipe_read = pipefds[0]; /* read end */
+    *pipe_write = pipefds[1];                     /* write end */
+
+    /* create another pipe that is used by the main thread to signal to the
+     * writer that it can exit. */
+    if (anetPipe(pipefds, 0, 0) == -1) {
+        close(*pipe_write);
+        close(server.slot_migration_pipe_read);
+        server.slot_migration_pipe_read = -1;
+        return C_ERR;
+    }
+    *safe_to_exit_pipe = pipefds[0];                    /* read end */
+    server.slot_migration_child_exit_pipe = pipefds[1]; /* write end */
+
+    server.slot_migration_pipe_conn = job->client->conn;
+    return C_OK;
+}
+
+/* Ends a slot snapshot: selects the db the source's client to the target
+ * is on, then sends SNAPSHOT-EOF. */
+int rioWriteSlotSnapshotEof(rio *aof, int dbid) {
+    if (rewriteSelectDbRio(aof, dbid) == C_ERR) return C_ERR;
+    rioWrite(aof, "*3\r\n", 4);
+    rioWriteBulkString(aof, "CLUSTER", 7);
+    rioWriteBulkString(aof, "SYNCSLOTS", 9);
+    rioWriteBulkString(aof, "SNAPSHOT-EOF", 12);
+    return C_OK;
+}
+
 /* Contains the logic run on the child process during the snapshot phase. */
 int childSnapshotForSyncSlot(rio *aof, slotMigrationJob *job) {
     list *slot_ranges = job->slot_ranges;
@@ -1852,65 +1938,77 @@ int childSnapshotForSyncSlot(rio *aof, slotMigrationJob *job) {
         }
     }
     /* Restore the db the parent assumes, since it doesn't see the SELECTs above. */
-    if (rewriteSelectDbRio(aof, job->client->db->id) == C_ERR) return C_ERR;
-    rioWrite(aof, "*3\r\n", 4);
-    rioWriteBulkString(aof, "CLUSTER", 7);
-    rioWriteBulkString(aof, "SYNCSLOTS", 9);
-    rioWriteBulkString(aof, "SNAPSHOT-EOF", 12);
-    return C_OK;
+    return rioWriteSlotSnapshotEof(aof, job->client->db->id);
+}
+
+/* Stop sending the snapshot to the target. In order to terminate gracefully,
+ * we first drain the pipe: the pipe is still read, and its bytes dropped,
+ * until the snapshot ends. */
+static void detachSlotMigrationSnapshotFromTarget(void) {
+    connection *conn = server.slot_migration_pipe_conn;
+    if (!conn) return;
+    server.slot_migration_pipe_conn = NULL;
+
+    /* Nothing is left to drain after EOF. */
+    if (server.slot_migration_child_exit_pipe == -1) return;
+
+    /* Edge case: we have special handling for when the target is slow to read
+     * the socket. We switch to partial writes, and stop draining the pipe until
+     * the target is ready to receive more. If reading the pipe is off, it means
+     * we are in the middle of this. Since we are disconnecting now, there is no
+     * need to complete that write, so continue draining the pipe. */
+    if (aeGetFileEvents(server.el, server.slot_migration_pipe_read) & AE_READABLE) return;
+    connSetWriteHandler(conn, NULL);
+    if (aeCreateFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE, slotMigrationPipeReadHandler,
+                          NULL) == AE_ERR) {
+        serverPanic("Unrecoverable error creating server.slot_migration_pipe_read file event.");
+    }
 }
 
 /* Kill the slot migration child using SIGUSR1 (so that the parent will know
- * the child did not exit for an error, but because we wanted), and performs
- * the cleanup needed. */
-void killSlotMigrationChild(void) {
-    /* No slot migration child? return. */
-    if (server.child_type != CHILD_TYPE_SLOT_MIGRATION) return;
+ * the child did not exit for an error, but because we wanted), or cancel the
+ * forkless slot migration snapshot, and performs the cleanup needed. */
+void killSlotMigrationSnapshot(void) {
+    /* No slot migration snapshot? return. */
+    if (!isSlotMigrationSnapshotInProgress()) return;
 
-    /* If we already closed the exit pipe, the child is already exiting.
-     * Sending SIGUSR1 now might cause a race condition/deadlock in the child,
-     * especially when compiled with coverage. */
+    detachSlotMigrationSnapshotFromTarget();
+
+    /* If we already closed the exit pipe, the snapshot is already finishing: the
+     * child is exiting, or the thread is about to close the iterator. Sending
+     * SIGUSR1 to the child now might cause a race condition/deadlock, especially
+     * when compiled with coverage. */
     if (server.slot_migration_child_exit_pipe == -1) {
-        serverLog(LL_NOTICE, "Slot migration child %ld is already exiting, not killing.", (long)server.child_pid);
+        if (isForkSlotSnapshotInProgress()) {
+            serverLog(LL_NOTICE, "Slot migration child %ld is already exiting, not killing.", (long)server.child_pid);
+        } else {
+            debugServerAssert(isForklessSlotSnapshotInProgress());
+            serverLog(LL_NOTICE, "Slot migration forkless snapshot is already finishing, not killing.");
+        }
         return;
     }
 
-    serverLog(LL_NOTICE, "Killing running slot migration child: %ld", (long)server.child_pid);
+    if (isForkSlotSnapshotInProgress()) {
+        serverLog(LL_NOTICE, "Killing running slot migration child: %ld", (long)server.child_pid);
 
-    /* Because we are not using here waitpid (like we have in killAppendOnlyChild
-     * and TerminateModuleForkChild), all the cleanup operations is done by
-     * checkChildrenDone, that later will find that the process killed. */
-    kill(server.child_pid, SIGUSR1);
+        /* Because we are not using here waitpid (like we have in killAppendOnlyChild
+         * and TerminateModuleForkChild), all the cleanup operations is done by
+         * checkChildrenDone, that later will find that the process killed. */
+        kill(server.child_pid, SIGUSR1);
+    } else {
+        debugServerAssert(isForklessSlotSnapshotInProgress());
+        serverLog(LL_NOTICE, "Stopping forkless slot migration snapshot.");
+        /* The thread notices the cancel before its next write, and the cleanup
+         * is done when bgiteration releases the iterator. */
+        forklessSlotSnapshotCancel();
+    }
 }
 
 /* Begin the snapshot for the provided job in a child process. */
-int slotExportJobBeginSnapshotToTargetSocket(slotMigrationJob *job) {
-    if (hasActiveSaveOrChild()) return C_ERR;
-
+int slotExportJobBeginForkSnapshotToTargetSocket(slotMigrationJob *job) {
     pid_t childpid;
     int pipefds[2], slot_migration_pipe_write = -1, safe_to_exit_pipe = -1;
-    serverAssert(server.slot_migration_pipe_read == -1 && server.slot_migration_child_exit_pipe == -1);
-
-    /* Before to fork, create a pipe that is used to transfer the slot data bytes to
-     * the parent, we can't let it write directly to the sockets, since in case
-     * of TLS we must let the parent handle a continuous TLS state when the
-     * child terminates and parent takes over. */
-    if (anetPipe(pipefds, O_NONBLOCK, 0) == -1) return C_ERR;
-    server.slot_migration_pipe_read = pipefds[0]; /* read end */
-    slot_migration_pipe_write = pipefds[1];       /* write end */
-
-    /* create another pipe that is used by the parent to signal to the child
-     * that it can exit. */
-    if (anetPipe(pipefds, 0, 0) == -1) {
-        close(slot_migration_pipe_write);
-        close(server.slot_migration_pipe_read);
-        server.slot_migration_pipe_read = -1;
-        return C_ERR;
-    }
-    safe_to_exit_pipe = pipefds[0];                     /* read end */
-    server.slot_migration_child_exit_pipe = pipefds[1]; /* write end */
-
-    server.slot_migration_pipe_conn = job->client->conn;
+    if (slotExportJobCreateSnapshotPipes(job, &slot_migration_pipe_write, &safe_to_exit_pipe) == C_ERR) return C_ERR;
 
     if ((childpid = serverFork(CHILD_TYPE_SLOT_MIGRATION)) == 0) {
         /* Child */
@@ -1961,6 +2059,46 @@ int slotExportJobBeginSnapshotToTargetSocket(slotMigrationJob *job) {
     return C_OK; /* Unreached. */
 }
 
+/* Starts a forkless snapshot of the job's slots. Fork and forkless snapshots
+ * write into the same pipe, and the main thread forwards it to the target. */
+int slotExportJobBeginForklessSnapshotToTargetSocket(slotMigrationJob *job) {
+    int pipe_write, safe_to_exit_pipe;
+    if (slotExportJobCreateSnapshotPipes(job, &pipe_write, &safe_to_exit_pipe) == C_ERR) return C_ERR;
+
+    int slots_count;
+    int *slots = getSlotsFromSlotRanges(job->slot_ranges, &slots_count);
+    char name[CLUSTER_NAMELEN + 32];
+    snprintf(name, sizeof(name), "slot-export-%.*s", CLUSTER_NAMELEN, job->name);
+    forklessSlotSnapshotStart(name, slots, slots_count, pipe_write, safe_to_exit_pipe, job->client->db->id);
+    zfree(slots);
+
+    if (aeCreateFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE, slotMigrationPipeReadHandler, NULL) == AE_ERR) {
+        serverPanic("Unrecoverable error creating server.slot_migration_pipe_read file event.");
+    }
+
+    serverLog(LL_NOTICE, "Started forkless snapshot for slot migration %s", job->description);
+    return C_OK;
+}
+
+/* Begin the snapshot for the provided job, forked or forkless depending on
+ * forkless-policy. */
+int slotExportJobBeginSnapshotToTargetSocket(slotMigrationJob *job) {
+    if (hasActiveSaveOrChild()) return C_ERR;
+
+    if (server.forkless_policy == FORKLESS_POLICY_PREFER_FORKLESS) {
+        switch (forklessSlotSnapshotFallbackReason()) {
+        case FORKLESS_FALLBACK_MODULE:
+            server.stat_forkless_fallbacks_module++;
+            serverLog(LL_WARNING, "Falling back to fork-based slot migration snapshot: forkless is configured but a "
+                                  "loaded module has not declared VALKEYMODULE_OPTIONS_HANDLE_FORKLESS");
+            break;
+        default:
+            return slotExportJobBeginForklessSnapshotToTargetSocket(job);
+        }
+    }
+    return slotExportJobBeginForkSnapshotToTargetSocket(job);
+}
+
 /* When a background slot migration terminates, call the right handler. */
 void backgroundSlotMigrationDoneHandler(int exitcode, int bysignal) {
     if (!bysignal && exitcode == 0) {
@@ -1970,17 +2108,7 @@ void backgroundSlotMigrationDoneHandler(int exitcode, int bysignal) {
     } else {
         serverLog(LL_WARNING, "Background SLOT MIGRATION transfer terminated by signal %d", bysignal);
     }
-    if (server.slot_migration_child_exit_pipe != -1) close(server.slot_migration_child_exit_pipe);
-    if (server.slot_migration_pipe_read > 0) {
-        aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
-        close(server.slot_migration_pipe_read);
-    }
-    server.slot_migration_child_exit_pipe = -1;
-    server.slot_migration_pipe_read = -1;
-    server.slot_migration_pipe_conn = NULL;
-    zfree(server.slot_migration_pipe_buff);
-    server.slot_migration_pipe_buff = NULL;
-    server.slot_migration_pipe_bufflen = 0;
+    resetSlotMigrationPipe();
 
     listIter li;
     listNode *ln;
