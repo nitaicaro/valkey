@@ -876,7 +876,7 @@ class BgIterationTest : public ::testing::Test {
         EXPECT_EQ(md, objectGetMetadata(de)); // the md location shouldn't have changed
         EXPECT_EQ(md_after_setkey, *md);      // the md value should still be the same
 
-        bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv);
+        bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv, -1);
         server.in_call--;
     }
 
@@ -919,7 +919,7 @@ class BgIterationTest : public ::testing::Test {
 
         // Replication happens after the deletion occurs
         ASSERT_EQ(server.in_call, 0); // test sanity check
-        bgIteration_handleCommandReplication(db, cmd, 2, argv);
+        bgIteration_handleCommandReplication(db, cmd, 2, argv, -1);
         decrRefCount(argv[0]);
         decrRefCount(argv[1]);
 
@@ -938,7 +938,7 @@ class BgIterationTest : public ::testing::Test {
         serverCommand *cmd = lookupCommandByCString("HDEL");
 
         ASSERT_EQ(server.in_call, 0); // test sanity check
-        bgIteration_handleCommandReplication(db, cmd, 3, argv);
+        bgIteration_handleCommandReplication(db, cmd, 3, argv, -1);
         for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
     }
 
@@ -1018,7 +1018,7 @@ class BgIterationTest : public ::testing::Test {
         server.db[dbid1] = aux;
         bgIteration_swapdb(dbid0, dbid1);
 
-        bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv);
+        bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, -1);
         server.in_call--;
 
         freeTestClient(c);
@@ -1065,7 +1065,7 @@ class BgIterationTest : public ::testing::Test {
 
         // and replicate
 
-        bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv);
+        bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, -1);
         server.in_call--;
 
         freeTestClient(c);
@@ -1974,7 +1974,7 @@ TEST_F(BgIterationTest, expireKeys_eventual_FutureKeyCreatedThenExpiredDuringSet
     argv[0] = createStringObjectFromCString("DEL");
     argv[1] = c->argv[1];
     serverCommand *cmd = lookupCommandByCString("DEL");
-    bgIteration_handleCommandReplication(getDbFromItemNum(8), cmd, 2, argv);
+    bgIteration_handleCommandReplication(getDbFromItemNum(8), cmd, 2, argv, -1);
     decrRefCount(argv[0]);
 
     // Now the SET will run, re-creating the item (which is still a future item)
@@ -1983,7 +1983,7 @@ TEST_F(BgIterationTest, expireKeys_eventual_FutureKeyCreatedThenExpiredDuringSet
     setKey(c, c->db, c->argv[1], &(value), SETKEY_ADD_OR_UPDATE);
 
     // Finally, replication will be sent because this is creating a new key
-    bgIteration_handleCommandReplication(getDbFromItemNum(8), c->cmd, c->argc, c->argv);
+    bgIteration_handleCommandReplication(getDbFromItemNum(8), c->cmd, c->argc, c->argv, -1);
     server.in_call--;
 
     // Test that everything comes as expected
@@ -2262,7 +2262,7 @@ TEST_F(BgIterationTest, writeWith2Keys_eventual_keyDeletedDuringSetReplace) {
     setKey(c, c->db, c->argv[1], &newValueRobj, SETKEY_ADD_OR_UPDATE);
 
     // Finally, we are letting bgIteration know that the write command was executed
-    bgIteration_handleCommandReplication(getDbFromItemNum(12), c->cmd, c->argc, c->argv);
+    bgIteration_handleCommandReplication(getDbFromItemNum(12), c->cmd, c->argc, c->argv, -1);
     server.in_call--;
 
     // Since the write command was not replicated, we expect all the keys to be read in the normal
@@ -2579,7 +2579,7 @@ TEST_F(BgIterationTest, copyHandlesProperDb_eventual) {
     // At this point the key would actually be deleted and recreated by COPY (no need to actually do this)
 
     // And finally the replication (this should queue replication)
-    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv);
+    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv, -1);
     server.in_call--;
 
     expectReadKey(it, 3);
@@ -3004,7 +3004,7 @@ TEST_F(BgIterationTest, multiNotReplicatedButDelRecreateAccess) {
     sdsfree(delKey);
     simpleDelItem(6); // H1
 
-    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv); // shouldn't replicate
+    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv, -1); // shouldn't replicate
 
     // Simulate SET H1 - the key doesn't exist, and would normally replicate and mark early iterate,
     //  but this is in a transaction, and we are not replicating this transaction.
@@ -3054,14 +3054,14 @@ TEST_F(BgIterationTest, multiCreatesNewKey_eventual) {
 
     // alsoPropagate() for the SET: propagateToBgIteration() sends MULTI first, then the SET
     struct serverCommand *cmd_multi = lookupCommandByCString("multi");
-    bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi);
-    bgIteration_handleCommandReplication(dbid, c->cmd, c->argc, c->argv);
+    bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi, -1);
+    bgIteration_handleCommandReplication(dbid, c->cmd, c->argc, c->argv, -1);
     server.in_call--;
     server.in_exec = 0;
 
     // propagatePendingCommands() closes the transaction with EXEC
     struct serverCommand *cmd_exec = lookupCommandByCString("exec");
-    bgIteration_handleCommandReplication(dbid, cmd_exec, 1, &shared.exec);
+    bgIteration_handleCommandReplication(dbid, cmd_exec, 1, &shared.exec, -1);
     server.in_call--;
 
     expectReadKeySequence(it, 1, 2); // already queued (same bucket as key 0)
@@ -3099,8 +3099,8 @@ TEST_F(BgIterationTest, multiCreatesNewKeyThenReadExpiresKey_eventual) {
     robj *value = dupStringObject(c->argv[2]);
     setKey(c, c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
     struct serverCommand *cmd_multi = lookupCommandByCString("multi");
-    bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi);
-    bgIteration_handleCommandReplication(dbid, c->cmd, c->argc, c->argv);
+    bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi, -1);
+    bgIteration_handleCommandReplication(dbid, c->cmd, c->argc, c->argv, -1);
     server.in_call--;
 
     advanceMultiClientToCommand(c, 1); // GET B0 - B0 is found to be expired
@@ -3112,14 +3112,14 @@ TEST_F(BgIterationTest, multiCreatesNewKeyThenReadExpiresKey_eventual) {
     robj *argv[2];
     argv[0] = createStringObjectFromCString("DEL");
     argv[1] = c->argv[1];
-    bgIteration_handleCommandReplication(dbid, lookupCommandByCString("DEL"), 2, argv);
+    bgIteration_handleCommandReplication(dbid, lookupCommandByCString("DEL"), 2, argv, -1);
     decrRefCount(argv[0]);
     server.in_call--;
     server.in_exec = 0;
 
     // propagatePendingCommands() closes the transaction with EXEC
     struct serverCommand *cmd_exec = lookupCommandByCString("exec");
-    bgIteration_handleCommandReplication(dbid, cmd_exec, 1, &shared.exec);
+    bgIteration_handleCommandReplication(dbid, cmd_exec, 1, &shared.exec, -1);
     server.in_call--;
 
     expectReadKeySequence(it, 3, 4); // already queued
@@ -3508,7 +3508,7 @@ TEST_F(BgIterationTest, checkNoKeysWriteIsReplicated) {
 
     c = getNoKeysWriteClient();
     simulateUnblockedWrite_inCall(c);
-    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv);
+    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv, -1);
     server.in_call--;
 
     expectReadKeySequence(it, 1, 2); // These were already in queue

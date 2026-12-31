@@ -3798,6 +3798,36 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         assert_equal $value [R 0 GET "{6ZJ}:0"]
         assert_equal $forks_before [getInfoProperty [R 1 info stats] total_forks]
     }
+
+    test "Writes during a forkless slot migration snapshot are applied once" {
+        ensure_slot_on_node 1 16383
+        R 1 debug populate 100 "{6ZJ}" 10
+        for {set i 0} {$i < 10} {incr i} {
+            R 1 SET "{6ZJ}:c$i" 0
+        }
+
+        # With a 20ms delay per key, the snapshot runs for about 2s.
+        test_config_set {R 1} rdb-key-save-delay 20000
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 1 16383]
+        wait_for_migration_field 1 $jobname state snapshotting
+
+        for {set n 0} {$n < 10} {incr n} {
+            for {set i 0} {$i < 10} {incr i} {
+                R 1 INCR "{6ZJ}:c$i"
+            }
+        }
+        R 1 SET "{6ZJ}:new" 1
+        assert_equal snapshotting [dict get [get_migration_by_name 1 $jobname] state]
+        R 1 config set rdb-key-save-delay 0
+
+        wait_for_migration 0 16383
+        assert_equal 111 [R 0 CLUSTER COUNTKEYSINSLOT 16383]
+        for {set i 0} {$i < 10} {incr i} {
+            assert_equal 10 [R 0 GET "{6ZJ}:c$i"]
+        }
+        assert_equal 1 [R 0 GET "{6ZJ}:new"]
+    }
 }
 
 foreach save_type {fork forkless} {

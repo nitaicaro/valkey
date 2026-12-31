@@ -343,6 +343,7 @@ typedef void (*iteratorFlushDbFunc)(genericIterator *genIt, int cur_dbid);
 typedef bool (*iteratorHasPassedItemFunc)(genericIterator *genIt, const_sds key, int cur_dbid);
 typedef int (*iteratorOriginalDbFunc)(genericIterator *genIt, int cur_dbid);
 typedef bool (*iteratorIsKeyInScopeFunc)(genericIterator *genIt, const_sds key);
+typedef bool (*iteratorIsSlotInScopeFunc)(genericIterator *genIt, int slot);
 
 // Function pointers supporting polymorphic iterator implementation
 struct genericIterator {
@@ -353,6 +354,7 @@ struct genericIterator {
     iteratorHasPassedItemFunc hasPassedItem;
     iteratorOriginalDbFunc originalDb;
     iteratorIsKeyInScopeFunc isKeyInScope;
+    iteratorIsSlotInScopeFunc isSlotInScope;
 };
 
 
@@ -630,6 +632,12 @@ static bool fullScanIteratorIsKeyInScope(genericIterator *genIt, const_sds key) 
     return true; // All keys are in scope
 }
 
+static bool fullScanIteratorIsSlotInScope(genericIterator *genIt, int slot) {
+    UNUSED(genIt);
+    UNUSED(slot);
+    return true; // All commands are in scope, including those with no slot
+}
+
 static genericIterator *fullScanIteratorCreate(void) {
     struct fullScanIterator *it = zmalloc(sizeof(struct fullScanIterator));
     it->orig_to_cur_db = zmalloc(sizeof(int) * server.dbnum);
@@ -648,6 +656,7 @@ static genericIterator *fullScanIteratorCreate(void) {
     it->callbacks.hasPassedItem = fullScanIteratorHasPassedItem;
     it->callbacks.originalDb = fullScanIteratorOriginalDb;
     it->callbacks.isKeyInScope = fullScanIteratorIsKeyInScope;
+    it->callbacks.isSlotInScope = fullScanIteratorIsSlotInScope;
 
     return (genericIterator *)it;
 }
@@ -765,11 +774,14 @@ static int compareSlots(const void *a, const void *b) {
 /* When checking if a command is in scope for this iterator, all of its keys should be either in
  * scope or not. In cluster mode enabled a command cannot reference keys from different slots, so
  * this assumption will always be true. */
-static bool clusterSlotIteratorIsKeyInScope(genericIterator *genIt, const_sds key) {
+static bool clusterSlotIteratorIsSlotInScope(genericIterator *genIt, int slot) {
     struct clusterSlotIterator *it = (struct clusterSlotIterator *)genIt;
-    if (!key) return false;
-    int slot = getKVStoreIndexForKey((sds)key);
     return bsearch(&slot, it->slots, it->slots_count, sizeof(int), compareSlots) != NULL;
+}
+
+static bool clusterSlotIteratorIsKeyInScope(genericIterator *genIt, const_sds key) {
+    if (!key) return false;
+    return clusterSlotIteratorIsSlotInScope(genIt, getKVStoreIndexForKey((sds)key));
 }
 
 static genericIterator *clusterSlotIteratorCreate(const int *slots, size_t slots_count) {
@@ -781,6 +793,7 @@ static genericIterator *clusterSlotIteratorCreate(const int *slots, size_t slots
     it->callbacks.hasPassedItem = clusterSlotIteratorHasPassedItem;
     it->callbacks.originalDb = clusterSlotIteratorOriginalDb;
     it->callbacks.isKeyInScope = clusterSlotIteratorIsKeyInScope;
+    it->callbacks.isSlotInScope = clusterSlotIteratorIsSlotInScope;
 
     serverAssert(slots_count > 0);
     it->slots = zmalloc(sizeof(int) * slots_count);
@@ -2541,7 +2554,8 @@ bool bgIteration_blockClientIfRequired(client *c) {
 void bgIteration_handleCommandReplication(int dbid,
                                           struct serverCommand *cmd,
                                           int argc,
-                                          robj **argv) {
+                                          robj **argv,
+                                          int slot) {
     if (BGITERATION_DEBUG) {
         // DEBUG - enable this to capture replication not queued because iteration is inactive
         if (0 && !bgIteration_iterationActive() && (isWriteCmd(cmd) || cmd->proc == multiCommand)) {
@@ -2681,6 +2695,7 @@ void bgIteration_handleCommandReplication(int dbid,
         // ** The code above maintains iterator state (regardless of replication)
         // ** The code below performs the replication (if necessary) and can be skipped
         if (!(it->iteration_flags & BGITERATOR_FLAG_REPLICATION)) continue;
+        if (!it->keyset_iter->isSlotInScope(it->keyset_iter, slot)) continue;
 
         bool replicate = false;
         if (useReplicationFlags) replicate = it->cur_cmd_may_replicate;

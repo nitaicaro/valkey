@@ -3966,7 +3966,7 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
  *
  * Called from alsoPropagate with regular params.
  * Called from propagatePendingCommands with dbid = -1 (to close multi/exec). */
-static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) {
+static void propagateToBgIteration(int dbid, int argc, robj **argv, int target, int slot) {
     /* STATIC indicates that we have sent the MULTI, and need to match it with
      *  an EXEC during propagatePendingCommands. */
     static bool sentMultiToBgIterator = false;
@@ -3990,11 +3990,11 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
                  * after each command. */
                 static struct serverCommand *cmd_multi = NULL; // STATIC
                 if (cmd_multi == NULL) cmd_multi = lookupCommandOrOriginal(&shared.multi, 1);
-                bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi);
+                bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi, -1);
                 sentMultiToBgIterator = true;
             }
             struct serverCommand *cmd = lookupCommandOrOriginal(argv, argc);
-            bgIteration_handleCommandReplication(dbid, cmd, argc, argv);
+            bgIteration_handleCommandReplication(dbid, cmd, argc, argv, slot);
             lastDbidSentToBgIterator = dbid;
         }
     } else {
@@ -4003,7 +4003,7 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
             // If a MULTI was sent to bgIterator via alsoPropagate(), then send the matching EXEC.
             static struct serverCommand *cmd_exec = NULL; // STATIC
             if (cmd_exec == NULL) cmd_exec = lookupCommandOrOriginal(&shared.exec, 1);
-            bgIteration_handleCommandReplication(lastDbidSentToBgIterator, cmd_exec, 1, &shared.exec);
+            bgIteration_handleCommandReplication(lastDbidSentToBgIterator, cmd_exec, 1, &shared.exec, -1);
             sentMultiToBgIterator = false;
         }
     }
@@ -4021,7 +4021,7 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
  * stack allocated).  The function automatically increments ref count of
  * passed objects, so the caller does not need to. */
 void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
-    propagateToBgIteration(dbid, argc, argv, target);
+    propagateToBgIteration(dbid, argc, argv, target, slot);
 
     robj **argvcopy;
     int j;
@@ -4103,7 +4103,7 @@ static void propagatePendingCommands(void) {
      * might be zero if there is no replica but we might be running bgIteration
      * for something other than replication.  If we sent the multi (to
      * bgIteration), we need to send the matching exec. */
-    propagateToBgIteration(-1, 0, NULL, 0);
+    propagateToBgIteration(-1, 0, NULL, 0, -1);
 
     if (server.also_propagate.numops == 0) return;
 

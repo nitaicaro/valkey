@@ -2165,6 +2165,9 @@ void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot) {
         if (!isSlotMigrationJobInProgress(job) ||
             job->state < SLOT_EXPORT_SNAPSHOTTING) continue;
         if (!isSlotInSlotRanges(slot, job->slot_ranges)) continue;
+        /* For a forkless snapshot, don't append the writes to the buffer. They
+         * are sent inline in the snapshot stream instead. */
+        if (job->state == SLOT_EXPORT_SNAPSHOTTING && forklessIteratorOwnsIncomingReplication()) continue;
 
         if (dbid != job->client->db->id) {
             serverAssert(selectDb(job->client, dbid) == C_OK);

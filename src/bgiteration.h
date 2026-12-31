@@ -347,12 +347,14 @@ bool bgIteration_blockClientIfRequired(client *c);
 /* After execution of a write command, the Valkey main thread must provide the command to iterators
  * which are interested in the replication feed.  It is required that all commands have been passed
  * through bgIteration_blockClientIfRequired(), however, it is permitted that the command can be
- * re-written for propagation. */
+ * re-written for propagation.  The slot is the one passed to alsoPropagate(), or -1 if the command
+ * has no slot.  A cluster slot iterator only replicates commands in its slots. */
 void bgIteration_handleCommandReplication(
     int dbid,
     struct serverCommand *cmd,
     int argc,
-    robj **argv);
+    robj **argv,
+    int slot);
 
 
 /* The memory that bgIteration uses while temporarily buffering replication data is not included in

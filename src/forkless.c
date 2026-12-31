@@ -47,6 +47,7 @@ typedef struct {
     int pipe_write;
     int safe_to_exit_pipe;
     int dbid; /* The db the snapshot ends on, see rioWriteSlotSnapshotEof(). */
+    int cur_db;
     int err_code;
 } forklessSlotSnapshotInfo;
 
@@ -54,17 +55,21 @@ typedef struct {
 static forklessSaveInfo *currentForklessSave = NULL;
 static forklessSlotSnapshotInfo *currentForklessSlotSnapshot = NULL;
 
-/* True while a socket forkless save's iterator is scanning the keyspace. During
- * that time the syncing replicas are not fed from the shared replication backlog
- * like normal replicas: the iterator inlines live writes into the RDB stream
- * instead, so they don't accumulate in the backlog for the whole scan.
- * canFeedReplicaReplBuffer checks this flag to keep the replicas out of the
- * backlog.
+/* True while a forkless iterator is scanning and inlines live writes into its
+ * stream, instead of the writes being buffered until the stream ends. Only one
+ * forkless save or slot migration snapshot runs at a time.
  *
- * The flag is cleared when the iterator finishes. From then on the replicas
+ * For a socket forkless save, the syncing replicas are not fed from the shared
+ * replication backlog like normal replicas, so the writes don't accumulate in
+ * the backlog for the whole scan. canFeedReplicaReplBuffer checks this flag to
+ * keep the replicas out of the backlog. Once the flag is cleared, the replicas
  * behave like those of a fork-based socket sync: they are pinned to the backlog
  * tail, the offset at that point goes into the RDB tail (repl-offset aux field),
- * and later writes are sent from the backlog after the replica ACKs. */
+ * and later writes are sent from the backlog after the replica ACKs.
+ *
+ * For a slot migration snapshot, writes to keys in the migrating slots are not
+ * added to the job's client output buffer. Once the flag is cleared, they are
+ * added to it like with a fork-based snapshot, and sent after the snapshot ends. */
 static bool iteratorOwnsIncomingReplication = false;
 
 /* Orders a cancel against the snapshot rename, so that once forklessSaveCancel()
@@ -1229,6 +1234,13 @@ sds forkless_catDebugInfo(sds info) {
                         status.dbentries_processed);
 }
 
+static int writeSlotSnapshotSelectDb(forklessSlotSnapshotInfo *info, int new_db) {
+    if (new_db == info->cur_db) return C_OK;
+    if (rewriteSelectDbRio(&info->aof, new_db) == C_ERR) return C_ERR;
+    info->cur_db = new_db;
+    return C_OK;
+}
+
 static void *forklessSlotSnapshotProcessor(void *arg) {
     forklessSlotSnapshotInfo *info = arg;
     serverSetCpuAffinity(server.bgsave_cpulist);
@@ -1241,28 +1253,30 @@ static void *forklessSlotSnapshotProcessor(void *arg) {
      * write until we notice it. So split large values into chunks, to notice a
      * cancel without writing the whole value first. */
     aof->max_processing_chunk = PROTO_IOBUF_LEN;
-    int dbid = -1;
     bgIteratorItem *item;
     while ((item = bgIteratorRead(info->iter))->type != BGITERATOR_ITEM_COMPLETE) {
         if (item->type == BGITERATOR_ITEM_TERMINATED) {
             info->err_code = C_ERR;
             break;
         }
-        /* Writes made during the snapshot are not sent from here yet. They
-         * still reach the target through the output buffer, as with fork, but
-         * a write to a key that was not sent yet is then applied twice. */
-        if (item->type != BGITERATOR_ITEM_DBENTRY) continue;
-        if (item->dbid != dbid) {
-            dbid = item->dbid;
-            if (rewriteSelectDbRio(aof, dbid) == C_ERR) {
-                info->err_code = C_ERR;
-                break;
-            }
-        }
-        if (rewriteObjectRio(aof, item->u.dbe.de, dbid) == C_ERR) {
-            info->err_code = C_ERR;
+        switch (item->type) {
+        case BGITERATOR_ITEM_DBENTRY:
+            if ((info->err_code = writeSlotSnapshotSelectDb(info, item->dbid)) == C_ERR) break;
+            info->err_code = rewriteObjectRio(aof, item->u.dbe.de, item->dbid);
+            break;
+
+        case BGITERATOR_ITEM_REPLICATION: {
+            if ((info->err_code = writeSlotSnapshotSelectDb(info, item->dbid)) == C_ERR) break;
+            sds cmd = catAppendOnlyGenericCommand(sdsempty(), item->u.repl.argc, item->u.repl.argv);
+            if (rioWrite(aof, cmd, sdslen(cmd)) == 0) info->err_code = C_ERR;
+            sdsfree(cmd);
             break;
         }
+
+        default:
+            break;
+        }
+        if (info->err_code == C_ERR) break;
     }
     if (info->err_code == C_OK && rioWriteSlotSnapshotEof(aof, info->dbid) == C_ERR) info->err_code = C_ERR;
     if (info->err_code == C_OK && rioFlush(aof) == 0) info->err_code = C_ERR;
@@ -1278,10 +1292,17 @@ static void *forklessSlotSnapshotProcessor(void *arg) {
     return NULL;
 }
 
+static bool forklessSlotSnapshotDoneIterating(void *privdata) {
+    UNUSED(privdata);
+    iteratorOwnsIncomingReplication = false;
+    return true;
+}
+
 static void forklessSlotSnapshotCleanup(bool terminated, void *privdata) {
     forklessSlotSnapshotInfo *info = privdata;
     serverAssert(info == currentForklessSlotSnapshot);
     currentForklessSlotSnapshot = NULL;
+    iteratorOwnsIncomingReplication = false;
     int exitcode = (terminated || info->err_code != C_OK) ? 1 : 0;
     zfree(info);
     backgroundSlotMigrationDoneHandler(exitcode, 0);
@@ -1301,13 +1322,15 @@ void forklessSlotSnapshotStart(const char *name,
     serverAssert(currentForklessSlotSnapshot == NULL);
 
     forklessSlotSnapshotInfo *info = zmalloc(sizeof(*info));
-    info->iter = bgIteratorCreateSlotsIter(name, BGITERATOR_CONSISTENCY_EVENTUAL, slots, slots_count, NULL,
-                                           forklessSlotSnapshotCleanup, info);
+    info->iter = bgIteratorCreateSlotsIter(name, BGITERATOR_CONSISTENCY_EVENTUAL, slots, slots_count,
+                                           forklessSlotSnapshotDoneIterating, forklessSlotSnapshotCleanup, info);
     info->pipe_write = pipe_write;
     info->safe_to_exit_pipe = safe_to_exit_pipe;
     info->dbid = dbid;
+    info->cur_db = -1;
     info->err_code = C_OK;
     currentForklessSlotSnapshot = info;
+    iteratorOwnsIncomingReplication = true;
 
     startBackgroundThread(forklessSlotSnapshotProcessor, info);
 }
