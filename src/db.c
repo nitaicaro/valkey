@@ -870,7 +870,7 @@ void flushAllDataAndResetRDB(int flags) {
     server.dirty += emptyData(-1, flags, NULL);
     if (isForkBgsaveInProgress()) killRDBChild();
     if (isForklessSaveInProgress()) forklessSaveCancel();
-    if (server.child_type == CHILD_TYPE_SLOT_MIGRATION) killSlotMigrationChild();
+    if (isSlotMigrationSnapshotInProgress()) killSlotMigrationSnapshot();
     if (server.saveparamslen > 0) {
         rdbSaveInfo rsi, *rsiptr;
         rsiptr = rdbPopulateSaveInfo(&rsi);
