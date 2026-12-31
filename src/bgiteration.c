@@ -660,18 +660,62 @@ static genericIterator *fullScanIteratorCreate(void) {
  * iterator is only used from within the Valkey main thread. */
 struct clusterSlotIterator {
     genericIterator callbacks; // (must be first item)
+
+    int *slots; // sorted
+    int slots_count;
+
+    /* Iteration goes over every slot of a DB before moving to the next DB. */
+    int iter_db;
+    int slot_idx;     // index in slots of the slot being iterated
+    kvstore *kvs;     // set while scanning slots[slot_idx] of iter_db
+    size_t ht_cursor; // cursor for scanning that hashtable
 };
 
 static void clusterSlotIteratorRelease(genericIterator *genIt) {
-    UNUSED(genIt);
-    serverAssert(false); // Not yet implemented
+    struct clusterSlotIterator *it = (struct clusterSlotIterator *)genIt;
+    if (it->kvs) resumeRehashForKvsHashtable(it->kvs, it->slots[it->slot_idx]);
+    zfree(it->slots);
+    zfree(it);
 }
 
 static fifo *clusterSlotIteratorGetEntries(genericIterator *genIt, int *orig_dbid, int *cur_dbid) {
-    UNUSED(genIt);
-    UNUSED(orig_dbid);
-    UNUSED(cur_dbid);
-    serverAssert(false); // Not yet implemented
+    struct clusterSlotIterator *it = (struct clusterSlotIterator *)genIt;
+    if (it->iter_db >= server.dbnum) return NULL; // Finished scanning
+
+    fifo *dbEntryFifo = fifoCreate();
+    while (fifoLength(dbEntryFifo) == 0) {
+        while (it->kvs == NULL) {
+            if (++it->slot_idx >= it->slots_count) {
+                it->slot_idx = 0;
+                if (++it->iter_db >= server.dbnum) {
+                    fifoRelease(dbEntryFifo);
+                    return NULL; // Iteration complete
+                }
+            }
+            serverDb *db = server.db[it->iter_db];
+            int slot = it->slots[it->slot_idx];
+            if (db != NULL && kvstoreHashtableSize(db->keys, slot) != 0) {
+                it->kvs = db->keys;
+                it->ht_cursor = 0;
+                pauseRehashForKvsHashtable(it->kvs, slot);
+            }
+        }
+
+        int slot = it->slots[it->slot_idx];
+        hashtable *ht = kvstoreGetHashtable(it->kvs, slot);
+        if (ht) {
+            it->ht_cursor = hashtableScan(ht, it->ht_cursor, fullScanIteratorScanCallback, dbEntryFifo);
+        } else {
+            it->ht_cursor = 0;
+        }
+
+        if (it->ht_cursor == 0) {
+            resumeRehashForKvsHashtable(it->kvs, slot);
+            it->kvs = NULL;
+        }
+    }
+    *orig_dbid = *cur_dbid = it->iter_db;
+    return dbEntryFifo;
 }
 
 static void clusterSlotIteratorSwapDb(genericIterator *genIt, int db1, int db2) {
@@ -682,16 +726,30 @@ static void clusterSlotIteratorSwapDb(genericIterator *genIt, int db1, int db2) 
 }
 
 static void clusterSlotIteratorFlushDb(genericIterator *genIt, int cur_dbid) {
-    UNUSED(genIt);
-    UNUSED(cur_dbid);
-    serverAssert(false); // Not yet implemented
+    struct clusterSlotIterator *it = (struct clusterSlotIterator *)genIt;
+    if (it->kvs && (cur_dbid == -1 || cur_dbid == it->iter_db)) {
+        resumeRehashForKvsHashtable(it->kvs, it->slots[it->slot_idx]);
+        it->kvs = NULL;
+    }
 }
 
 static bool clusterSlotIteratorHasPassedItem(genericIterator *genIt, const_sds key, int cur_dbid) {
-    UNUSED(genIt);
-    UNUSED(key);
-    UNUSED(cur_dbid);
-    serverAssert(false); // Not yet implemented
+    struct clusterSlotIterator *it = (struct clusterSlotIterator *)genIt;
+    if (!genIt->isKeyInScope(genIt, key)) return false;
+
+    if (cur_dbid < it->iter_db) return true;
+    if (cur_dbid > it->iter_db) return false;
+    if (it->slot_idx < 0) return false; // Haven't started yet
+
+    int key_slot = getKVStoreIndexForKey((sds)key);
+    int cur_slot = it->slots[it->slot_idx];
+    if (key_slot < cur_slot) return true;
+    if (key_slot > cur_slot) return false;
+
+    if (it->kvs == NULL) return true; // just finished this slot
+
+    hashtable *ht = kvstoreGetHashtable(it->kvs, key_slot);
+    return hashtableScanHasPassedKey(ht, key, it->ht_cursor);
 }
 
 static int clusterSlotIteratorOriginalDb(genericIterator *genIt, int cur_dbid) {
@@ -700,13 +758,18 @@ static int clusterSlotIteratorOriginalDb(genericIterator *genIt, int cur_dbid) {
     return cur_dbid; // swap not supported in cluster mode
 }
 
+static int compareSlots(const void *a, const void *b) {
+    return *(const int *)a - *(const int *)b;
+}
+
 /* When checking if a command is in scope for this iterator, all of its keys should be either in
  * scope or not. In cluster mode enabled a command cannot reference keys from different slots, so
  * this assumption will always be true. */
 static bool clusterSlotIteratorIsKeyInScope(genericIterator *genIt, const_sds key) {
-    UNUSED(genIt);
-    UNUSED(key);
-    serverAssert(false); // Not yet implemented
+    struct clusterSlotIterator *it = (struct clusterSlotIterator *)genIt;
+    if (!key) return false;
+    int slot = getKVStoreIndexForKey((sds)key);
+    return bsearch(&slot, it->slots, it->slots_count, sizeof(int), compareSlots) != NULL;
 }
 
 static genericIterator *clusterSlotIteratorCreate(const int *slots, size_t slots_count) {
@@ -719,9 +782,14 @@ static genericIterator *clusterSlotIteratorCreate(const int *slots, size_t slots
     it->callbacks.originalDb = clusterSlotIteratorOriginalDb;
     it->callbacks.isKeyInScope = clusterSlotIteratorIsKeyInScope;
 
-    UNUSED(slots);
-    UNUSED(slots_count);
-    serverAssert(false); // Not yet implemented
+    serverAssert(slots_count > 0);
+    it->slots = zmalloc(sizeof(int) * slots_count);
+    memcpy(it->slots, slots, sizeof(int) * slots_count);
+    qsort(it->slots, slots_count, sizeof(int), compareSlots);
+    it->slots_count = slots_count;
+    it->iter_db = 0;
+    it->slot_idx = -1;
+    it->kvs = NULL;
 
     return (genericIterator *)it;
 }
